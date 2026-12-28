@@ -25,7 +25,58 @@
 </head>
 <body>
   <cast-media-player></cast-media-player>
+  <script src="pieces.js"></script>
   <script>
+    const player = cast.framework.CastReceiverContext.getInstance().getPlayerManager();
+    const { LoadRequestData, MediaInformation, MessageType, HlsSegmentFormat } = cast.framework.messages;
+    const { EventType } = cast.framework.events;
+
+    // While an episode plays in pieces (pieces.js): the request as the app sent
+    // it, the playlist's address, and where the episode has got to.
+    let plain = null;
+    let playlist = null;
+    let place = 0;
+    // The request that plays the plain file after its pieces failed.
+    let again = false;
+
+    player.setMessageInterceptor(MessageType.LOAD, async (load) => {
+      const pieces = !again;
+      again = false;
+      plain = null;
+      if (playlist) URL.revokeObjectURL(playlist);
+      playlist = null;
+      const media = load.media;
+      if (!pieces || !media) return load;
+      try {
+        const list = await listOfPieces(media.contentUrl || media.contentId);
+        plain = Object.assign(new LoadRequestData(), load);
+        plain.media = Object.assign(new MediaInformation(), media);
+        place = load.currentTime || 0;
+        // A short address: the device tells every phone what it's playing, and
+        // the playlist itself would be too long for that message.
+        playlist = URL.createObjectURL(new Blob([list], { type: 'application/vnd.apple.mpegurl' }));
+        media.contentUrl = playlist;
+        media.contentType = 'application/vnd.apple.mpegurl';
+        media.hlsSegmentFormat = HlsSegmentFormat.MP3;
+      } catch (reason) {
+        console.info(`Playing the plain file: ${reason.message}`);
+      }
+      return load;
+    });
+
+    player.addEventListener(EventType.TIME_UPDATE, (event) => {
+      if (event.currentMediaTime) place = event.currentMediaTime;
+    });
+
+    player.addEventListener(EventType.ERROR, () => {
+      if (!plain) return;
+      const request = plain;
+      request.currentTime = place;
+      plain = null;
+      again = true;
+      Promise.resolve(player.load(request)).catch(() => {}).then(() => { again = false; });
+    });
+
     // On a TV the player is on screen; on a speaker (audio only) the same
     // page runs with no screen.
     cast.framework.CastReceiverContext.getInstance().start();
