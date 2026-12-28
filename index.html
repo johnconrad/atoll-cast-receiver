@@ -48,7 +48,7 @@
       const media = load.media;
       if (!pieces || !media) return load;
       try {
-        const list = await listOfPieces(media.contentUrl || media.contentId);
+        const list = await listOfPieces(media.contentUrl || media.contentId, media.duration);
         plain = Object.assign(new LoadRequestData(), load);
         plain.media = Object.assign(new MediaInformation(), media);
         place = load.currentTime || 0;
