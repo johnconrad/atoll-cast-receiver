@@ -51,48 +51,59 @@
     return text.indexOf('Xing') >= 0 || text.indexOf('VBRI') >= 0;
   }
 
-  async function read(url, from, length, signal) {
-    const response = await fetch(url, { headers: { Range: `bytes=${from}-${from + length - 1}` }, signal });
-    if (response.status !== 206) throw new Error(`asked for a part, got ${response.status}`);
+  async function read(url, from, length) {
+    const response = await fetch(url, { headers: { Range: `bytes=${from}-${from + length - 1}` } });
+    if (response.status !== 206) {
+      // The host may be sending the whole file: don't take it.
+      if (response.body && response.body.cancel) response.body.cancel().catch(() => {});
+      throw new Error(`asked for a part, got ${response.status}`);
+    }
     const total = /\/(\d+)$/.exec(response.headers.get('Content-Range') || '');
     return { bytes: new Uint8Array(await response.arrayBuffer()), total: total && Number(total[1]), url: response.url || url };
   }
 
+  async function cut(address) {
+    const head = await read(address, 0, 65536);
+    if (!head.total) throw new Error("the file's size isn't known");
+    // Where the redirects ended, so that every piece is of the same file.
+    const url = head.url;
+    const tag = endOfTag(head.bytes);
+    const bytes = tag + 8192 <= head.bytes.length
+      ? head.bytes.subarray(tag)
+      : (await read(url, tag, 8192)).bytes;
+    const frame = firstFrame(bytes);
+    if (!frame) throw new Error('not an MP3');
+    if (saysItVaries(bytes, frame)) throw new Error('a varying bitrate');
+
+    // A place in time is a place in the file only if the bitrate never changes.
+    const start = tag + frame.index;
+    await Promise.all(SPOTS.map(async (spot) => {
+      const part = await read(url, start + Math.floor((head.total - start) * spot), 8192);
+      const there = firstFrame(part.bytes);
+      if (!there || there.kbps !== frame.kbps || there.hz !== frame.hz) throw new Error('a varying bitrate');
+    }));
+
+    const frames = Math.round(PIECE_SECONDS * frame.hz / frame.samples);
+    const seconds = frames * frame.samples / frame.hz;
+    const at = (piece) => start + Math.floor(piece * frames * frame.size);
+    const lines = ['#EXTM3U', '#EXT-X-VERSION:4', `#EXT-X-TARGETDURATION:${Math.ceil(seconds)}`, '#EXT-X-PLAYLIST-TYPE:VOD'];
+    for (let piece = 0; at(piece) < head.total; piece++) {
+      const length = Math.min(at(piece + 1), head.total) - at(piece);
+      const lasts = Math.min(seconds, length / (frame.kbps * 125));
+      lines.push(`#EXTINF:${lasts.toFixed(5)},`, `#EXT-X-BYTERANGE:${length}@${at(piece)}`, url);
+    }
+    lines.push('#EXT-X-ENDLIST', '');
+    return lines.join('\n');
+  }
+
   async function listOfPieces(address) {
-    const stop = new AbortController();
-    const timer = setTimeout(() => stop.abort(), PATIENCE_MS);
+    // A Nest Mini's engine isn't a browser's: it has no AbortController.
+    let timer;
+    const late = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('the host is slow')), PATIENCE_MS);
+    });
     try {
-      const head = await read(address, 0, 65536, stop.signal);
-      if (!head.total) throw new Error("the file's size isn't known");
-      // Where the redirects ended, so that every piece is of the same file.
-      const url = head.url;
-      const tag = endOfTag(head.bytes);
-      const bytes = tag + 8192 <= head.bytes.length
-        ? head.bytes.subarray(tag)
-        : (await read(url, tag, 8192, stop.signal)).bytes;
-      const frame = firstFrame(bytes);
-      if (!frame) throw new Error('not an MP3');
-      if (saysItVaries(bytes, frame)) throw new Error('a varying bitrate');
-
-      // A place in time is a place in the file only if the bitrate never changes.
-      const start = tag + frame.index;
-      await Promise.all(SPOTS.map(async (spot) => {
-        const part = await read(url, start + Math.floor((head.total - start) * spot), 8192, stop.signal);
-        const there = firstFrame(part.bytes);
-        if (!there || there.kbps !== frame.kbps || there.hz !== frame.hz) throw new Error('a varying bitrate');
-      }));
-
-      const frames = Math.round(PIECE_SECONDS * frame.hz / frame.samples);
-      const seconds = frames * frame.samples / frame.hz;
-      const at = (piece) => start + Math.floor(piece * frames * frame.size);
-      const lines = ['#EXTM3U', '#EXT-X-VERSION:4', `#EXT-X-TARGETDURATION:${Math.ceil(seconds)}`, '#EXT-X-PLAYLIST-TYPE:VOD'];
-      for (let piece = 0; at(piece) < head.total; piece++) {
-        const length = Math.min(at(piece + 1), head.total) - at(piece);
-        const lasts = Math.min(seconds, length / (frame.kbps * 125));
-        lines.push(`#EXTINF:${lasts.toFixed(5)},`, `#EXT-X-BYTERANGE:${length}@${at(piece)}`, url);
-      }
-      lines.push('#EXT-X-ENDLIST', '');
-      return lines.join('\n');
+      return await Promise.race([cut(address), late]);
     } finally {
       clearTimeout(timer);
     }

@@ -1,6 +1,8 @@
 // node --test
 const test = require('node:test');
 const assert = require('node:assert');
+// As on a Nest Mini, whose engine isn't a browser's.
+delete globalThis.AbortController;
 require('./pieces.js');
 
 /** An MP3 at 44.1 kHz: one header for each bitrate asked for, and silence between. */
@@ -78,4 +80,12 @@ test('refuses what is not an MP3, a host that ignores parts, and a read that is 
   await assert.rejects(listOfPieces('https://host/a.mp3'), /got 200/);
   globalThis.fetch = async () => { throw new TypeError('Failed to fetch'); };
   await assert.rejects(listOfPieces('https://host/a.mp3'), /Failed to fetch/);
+});
+
+test('gives up on a slow host', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  globalThis.fetch = () => new Promise(() => {});
+  const list = listOfPieces('https://host/a.mp3');
+  t.mock.timers.tick(5000);
+  await assert.rejects(list, /slow/);
 });
